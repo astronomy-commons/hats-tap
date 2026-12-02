@@ -1,3 +1,13 @@
+> [!WARNING]
+> **UNOFFICIAL, UNSTABLE PROTOTYPE — NOT FOR PRODUCTION USE.**
+> This branch (`irsa-tap-native`) is a personal experiment by an individual developer. It is
+> **not** an official release, product, or service of the hats-tap / LSDB / astronomy-commons
+> projects, IPAC, IRSA, Caltech, NASA, or the SPHEREx mission, and is not endorsed or supported by
+> any of them. It may change or disappear at any time, may contain bugs that return incorrect
+> results, and has had no security review. Host names, paths and URLs mentioned here refer to a
+> private development setup and are not public services.
+> For the real project see https://github.com/astronomy-commons/hats-tap.
+
 # What we changed in hats-tap, and why
 
 Date: 2026-12-01. Upstream: `https://github.com/astronomy-commons/hats-tap` (base commit `571cc28`).
