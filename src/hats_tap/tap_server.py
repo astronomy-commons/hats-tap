@@ -17,7 +17,9 @@ import xml.etree.ElementTree as ET  # noqa: N817
 from xml.dom import minidom
 
 import lsdb
-from flask import Flask, Response, request
+import numpy as np
+import pandas as pd
+from flask import Flask, Response, request, send_from_directory
 
 from .adql_to_lsdb import parse_adql_entities
 
@@ -47,7 +49,17 @@ def log_request_info():
 
 # Initialize TAP schema database
 # The database will be created if it doesn't exist when the server starts
-TAP_SCHEMA_DB_PATH = os.path.join(os.path.dirname(__file__), "tap_schema.db")
+TAP_SCHEMA_DB_PATH = os.environ.get(
+    "HATS_TAP_SCHEMA_DB", os.path.join(os.path.dirname(__file__), "tap_schema.db")
+)
+# Root directory (or URL) holding the HATS catalogs; table "a.b" maps to {root}/a/b/
+HATS_TAP_CATALOG_ROOT = os.environ.get("HATS_TAP_CATALOG_ROOT", "/var/www/data.lsdb.io/html/hats")
+# Directory with a browser search page served at /ui/ (optional)
+HATS_TAP_UI_DIR = os.environ.get("HATS_TAP_UI_DIR", "")
+# Row cap for queries without TOP
+HATS_TAP_MAXREC = int(os.environ.get("HATS_TAP_MAXREC", "100000"))
+# Public base URL advertised in /capabilities
+HATS_TAP_BASE_URL = os.environ.get("HATS_TAP_BASE_URL", "http://localhost:43213/")
 tap_schema_db = TAPSchemaDatabase(TAP_SCHEMA_DB_PATH, qualified="tap_schema")
 
 
@@ -88,7 +100,7 @@ def get_column_metadata(table_name: str):
         return {}
 
     # Try the table name as-is first
-    query = "SELECT column_name, datatype, unit, ucd, description FROM columns WHERE table_name = ?"
+    query = "SELECT column_name, datatype, unit, ucd, description, size FROM columns WHERE table_name = ?"
     try:
         tap_schema_db.connect()
         results = tap_schema_db.query(query, (table_name,))
@@ -106,6 +118,7 @@ def get_column_metadata(table_name: str):
                 "unit": row.get("unit", ""),
                 "ucd": row.get("ucd", ""),
                 "description": row.get("description", ""),
+                "size": row.get("size"),
             }
 
         return metadata
@@ -142,6 +155,22 @@ def format_xml_with_indentation(element):
 
     # Add XML declaration and return
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + "\n".join(lines)
+
+
+def _td_text(value):
+    """Format one TABLEDATA cell; arrays become space-separated values."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return " ".join(_td_text(v) for v in value)
+    if isinstance(value, float) and value != value:
+        return "NaN"
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value)
 
 
 def create_votable_response(data, columns, query_info, column_metadata=None):
@@ -183,6 +212,11 @@ def create_votable_response(data, columns, query_info, column_metadata=None):
     # Add TABLE element
     table = ET.SubElement(resource, "TABLE", {"name": query_info.get("table", "results")})
 
+    # Columns holding per-row arrays (e.g. nested/list columns)
+    array_columns = {
+        c for c in columns if any(isinstance(r.get(c), (list, tuple, np.ndarray)) for r in data[:50])
+    }
+
     # Add FIELD elements for each column
     for col in columns:
         field_attrs = {
@@ -220,6 +254,8 @@ def create_votable_response(data, columns, query_info, column_metadata=None):
                 field_attrs["unit"] = "mag"
                 field_attrs["ucd"] = "phot.mag"
 
+        if col in array_columns or (column_metadata and (column_metadata.get(col) or {}).get("size")):
+            field_attrs["arraysize"] = "*"
         ET.SubElement(table, "FIELD", field_attrs)
 
     # Add DATA element with TABLEDATA
@@ -232,7 +268,7 @@ def create_votable_response(data, columns, query_info, column_metadata=None):
         for col in columns:
             td = ET.SubElement(tr, "TD")
             value = row_data.get(col, "")
-            td.text = str(value) if value is not None else ""
+            td.text = _td_text(value)
 
     # Format and return the XML with proper indentation
     return format_xml_with_indentation(votable)
@@ -341,6 +377,30 @@ curl -X POST https://tap.data.lsdb.io/sync \\
     return html
 
 
+def _unsupported_adql(query):
+    """Name an ADQL construct the LSDB translation would silently ignore, or return None."""
+    bare = re.sub(r"'[^']*'", "''", query)  # ignore string literals
+    if re.search(r"\bOR\b", bare, re.IGNORECASE):
+        return "OR is not supported (results would be wrong); run separate queries"
+    if re.search(r"\b(POLYGON|BOX)\s*\(", bare, re.IGNORECASE):
+        return "only CIRCLE regions are supported (POLYGON/BOX would be ignored)"
+    if re.search(r"\bBETWEEN\b", bare, re.IGNORECASE):
+        return "BETWEEN is not supported; use col >= a AND col <= b"
+    return None
+
+
+@app.route("/ui")
+@app.route("/ui/")
+@app.route("/ui/<path:name>")
+def ui(name="index.html"):
+    """Serve the browser search page, if HATS_TAP_UI_DIR is set."""
+    if not HATS_TAP_UI_DIR:
+        return Response("UI not configured (set HATS_TAP_UI_DIR)", status=404, mimetype="text/plain")
+    if request.path == "/ui":
+        return Response(status=308, headers={"Location": "/ui/"})
+    return send_from_directory(HATS_TAP_UI_DIR, name)
+
+
 @app.route("/sync", methods=["GET", "POST"])
 def sync_query():
     """
@@ -386,6 +446,15 @@ def sync_query():
             data, result_columns = query_tap_schema(query)
             table_name = "tap_schema"
         else:
+            # The translator silently drops these (wrong rows, no error): refuse them instead.
+            unsupported = _unsupported_adql(query)
+            if unsupported:
+                return Response(
+                    create_error_votable(f"Unsupported ADQL: {unsupported}", query),
+                    mimetype="application/xml",
+                    status=400,
+                )
+
             # Parse the ADQL query to get entities
             entities = parse_adql_entities(query)
 
@@ -406,7 +475,7 @@ def sync_query():
             # 3. If we're running on epyc, this is the direct path to the data,
             #    for best performance:
             #    catalog_prefix = "/var/www/data.lsdb.io/html/hats"
-            catalog_prefix = "/var/www/data.lsdb.io/html/hats"
+            catalog_prefix = HATS_TAP_CATALOG_ROOT.rstrip("/")
             if "." in table:
                 parts = table.split(".")
                 catalog_url = f"{catalog_prefix}/{parts[0]}/{parts[1]}/"
@@ -426,14 +495,25 @@ def sync_query():
                 # TODO: Other supported filters should be constructed here
                 # TODO: such as PolygonSearch
 
-            cat = lsdb.open_catalog(
-                catalog_url,
-                columns=entities["columns"],
-                search_filter=search_filter,
-                # NOTE: these filters sort of work, but fail with string values like "VARIABLE"
-                filters=filters,
-            )
-            result_df = cat.head(entities["limits"])
+            try:
+                cat = lsdb.open_catalog(
+                    catalog_url,
+                    columns=entities["columns"],
+                    search_filter=search_filter,
+                    # NOTE: these filters sort of work, but fail with string values like "VARIABLE"
+                    filters=filters or None,
+                )
+                # TOP n wins; without TOP the server default caps the result.
+                # A client MAXREC further limits either.
+                limit = entities["limits"] or HATS_TAP_MAXREC
+                if params.get("MAXREC"):
+                    limit = min(limit, int(params["MAXREC"]))
+                result_df = cat.head(limit)
+            except ValueError as e:
+                # Cone/polygon outside the catalog footprint: an empty result, not an error
+                if "no coverage" not in str(e):
+                    raise
+                result_df = pd.DataFrame(columns=entities["columns"] or [])
 
             # Convert DataFrame to VOTable data format
             data, result_columns = dataframe_to_votable_data(result_df)
@@ -523,7 +603,7 @@ def capabilities():
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
     <capability standardID="ivo://ivoa.net/std/TAP">
         <interface xsi:type="tr:ParamHTTP" role="std">
-            <accessURL use="base">http://localhost:5000/</accessURL>
+            <accessURL use="base">__BASE_URL__</accessURL>
         </interface>
         <language>
             <name>ADQL</name>
@@ -549,8 +629,14 @@ def capabilities():
         </outputFormat>
     </capability>
 </capabilities>
-"""
+""".replace("__BASE_URL__", HATS_TAP_BASE_URL)
     return Response(xml, mimetype="application/xml")
+
+
+_VS_NS = {
+    "xmlns:vs": "http://www.ivoa.net/xml/VODataService/v1.1",
+    "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
+}
 
 
 def generate_tables_xml():
@@ -561,7 +647,7 @@ def generate_tables_xml():
         String containing tableset XML with schemas, tables, and columns
     """
     # Create tableset root element
-    tableset = ET.Element("tableset", {"xmlns": "http://www.ivoa.net/xml/VODataService/v1.1"})
+    tableset = ET.Element("tableset", _VS_NS)
 
     try:
         # Query schemas from database
@@ -600,35 +686,8 @@ def generate_tables_xml():
 
                 # Query columns for this table
                 # Table names in columns table are fully qualified (schema.table)
-                full_table_name = f"{schema_name}.{table_name}"
-                columns = tap_schema_db.query(
-                    "SELECT column_name, datatype, unit, ucd, description "
-                    "FROM columns WHERE table_name = ? ORDER BY column_name",
-                    (full_table_name,),
-                )
-
-                for column_row in columns:
-                    # Create column element
-                    column_elem = ET.SubElement(table_elem, "column")
-
-                    col_name_elem = ET.SubElement(column_elem, "name")
-                    col_name_elem.text = column_row["column_name"]
-
-                    if column_row.get("datatype"):
-                        datatype_elem = ET.SubElement(column_elem, "dataType")
-                        datatype_elem.text = column_row["datatype"]
-
-                    if column_row.get("unit"):
-                        unit_elem = ET.SubElement(column_elem, "unit")
-                        unit_elem.text = column_row["unit"]
-
-                    if column_row.get("ucd"):
-                        ucd_elem = ET.SubElement(column_elem, "ucd")
-                        ucd_elem.text = column_row["ucd"]
-
-                    if column_row.get("description"):
-                        col_desc_elem = ET.SubElement(column_elem, "description")
-                        col_desc_elem.text = column_row["description"]
+                full_table_name = table_name if "." in table_name else f"{schema_name}.{table_name}"
+                _add_table_columns(table_elem, full_table_name)
 
         # Format and return the XML with proper indentation
         return format_xml_with_indentation(tableset)
@@ -639,11 +698,62 @@ def generate_tables_xml():
         return '<?xml version="1.0" encoding="UTF-8"?>\n<tableset xmlns="http://www.ivoa.net/xml/VODataService/v1.1"/>'
 
 
+def _add_table_columns(table_elem, full_table_name):
+    """Append VODataService <column> elements for one table (in tap_schema.db column order)."""
+    columns = tap_schema_db.query(
+        "SELECT column_name, datatype, unit, ucd, description, size "
+        "FROM columns WHERE table_name = ? ORDER BY rowid",
+        (full_table_name,),
+    )
+    for column_row in columns:
+        # Create column element
+        column_elem = ET.SubElement(table_elem, "column")
+
+        col_name_elem = ET.SubElement(column_elem, "name")
+        col_name_elem.text = column_row["column_name"]
+
+        if column_row.get("datatype"):
+            dt_attrs = {"xsi:type": "vs:VOTableType"}
+            if column_row.get("size"):
+                dt_attrs["arraysize"] = str(column_row["size"])
+            datatype_elem = ET.SubElement(column_elem, "dataType", dt_attrs)
+            datatype_elem.text = column_row["datatype"]
+
+        if column_row.get("unit"):
+            unit_elem = ET.SubElement(column_elem, "unit")
+            unit_elem.text = column_row["unit"]
+
+        if column_row.get("ucd"):
+            ucd_elem = ET.SubElement(column_elem, "ucd")
+            ucd_elem.text = column_row["ucd"]
+
+        if column_row.get("description"):
+            col_desc_elem = ET.SubElement(column_elem, "description")
+            col_desc_elem.text = column_row["description"]
+
+
 @app.route("/tables")
 def tables():
     """Return available tables metadata from tap_schema.db."""
     xml = generate_tables_xml()
     return Response(xml, mimetype="application/xml")
+
+
+@app.route("/tables/<path:table_name>")
+def table_detail(table_name):
+    """VOSI-1.1 single-table metadata (used by pyvo/TOPCAT for lazy column loading)."""
+    tap_schema_db.connect()
+    rows = tap_schema_db.query(
+        "SELECT table_name, description FROM tables WHERE table_name = ?", (table_name,)
+    )
+    if not rows:
+        return Response(f"table {table_name} not found", status=404, mimetype="text/plain")
+    table_elem = ET.Element("vs:table", _VS_NS)
+    ET.SubElement(table_elem, "name").text = table_name
+    if rows[0].get("description"):
+        ET.SubElement(table_elem, "description").text = rows[0]["description"]
+    _add_table_columns(table_elem, table_name)
+    return Response(format_xml_with_indentation(table_elem), mimetype="application/xml")
 
 
 def main():
