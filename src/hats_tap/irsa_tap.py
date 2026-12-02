@@ -193,7 +193,7 @@ def sync():
         data, mime, _ = execute(p, ups)
         return Response(data, mimetype=mime)
     except ADQLError as e:
-        log.info("query error: %s", e)
+        log.info("query error: %s | %s", e, " ".join((p.get("QUERY") or "").split())[:400])
         return err(str(e), 400, p.get("QUERY"))
     except Exception as e:  # noqa: BLE001
         log.exception("query failed")

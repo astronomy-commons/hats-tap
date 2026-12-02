@@ -86,7 +86,7 @@ abs acos all allocate alter and any are as asc asin assertion at atan atan2 auth
 bit bit_length both box by cascade cascaded case cast catalog ceiling centroid char char_length character
 character_length check circle close coalesce collate collation column commit connect connection constraint
 constraints contains continue convert coord1 coord2 coordsys corresponding cos cot count create cross current
-current_date current_time current_timestamp current_user cursor date day deallocate dec decimal declare default
+current_date current_time current_timestamp current_user cursor date day deallocate decimal declare default
 deferrable deferred degrees delete desc describe descriptor diagnostics disconnect distance distinct domain double
 drop else end end-exec escape except exception exec execute exists exp external extract false fetch first float
 floor for foreign found from full get global go goto grant group having hour identity ilike immediate in
@@ -103,7 +103,10 @@ user using value values varchar varying view when whenever where with work write
 
 
 def adql_name(name):
-    """Column name as it must be written in ADQL (TAP_SCHEMA.columns.column_name)."""
+    """Column name as it must be written in ADQL (TAP_SCHEMA.columns.column_name).
+
+    DEC is left out of the reserved list on purpose: it is the universal declination column name and
+    taplint, IRSA and other services treat it as a regular identifier."""
     import re as _re
     if _re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) and name.lower() not in ADQL_RESERVED:
         return name
