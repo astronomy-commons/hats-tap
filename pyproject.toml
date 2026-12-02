@@ -18,8 +18,11 @@ classifiers = [
 dynamic = ["version"]
 requires-python = ">=3.11"
 dependencies = [
+    "astropy>=6.0",
     "Flask>=2.0.0",
-    "lsdb>=0.6.0",
+    "lsdb>=0.12.0",
+    "mocpy",
+    "pyarrow>=17",
     "pandas",
     "pyvo>=1.4",
     "queryparser-python3",
